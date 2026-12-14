@@ -20,9 +20,17 @@ pub use resource_storage::ResourceStorage;
 #[cfg(not(target_arch = "wasm32"))]
 pub use sound::{Sound, SoundHandle};
 
-pub use mesh::{Mesh, MeshData, MeshHandle, MeshVertex};
+pub(crate) use mesh::{vertex_bounds, PackedVertexAttributes};
+pub use mesh::{Mesh, MeshData, MeshHandle, MeshVertex, TraceLod};
 
 pub(crate) use texture::parse_cooked_tex;
+
+#[cfg(feature = "gltf_loading")]
+pub use pill_assets::gltf_scene::{
+    gltf_image_kinds, gltf_resource_uris, parse_gltf_scene, CookedImages, GltfAlphaMode,
+    GltfMaterialData, GltfMeshData, GltfResourceUris, GltfSceneData, GltfTextureData,
+};
+
 pub use texture::{Texture, TextureHandle, TextureType};
 
-pub use material::{Material, MaterialHandle};
+pub use material::{BlendMode, Material, MaterialHandle};

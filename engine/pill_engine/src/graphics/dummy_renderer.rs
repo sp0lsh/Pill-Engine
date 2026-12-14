@@ -2,8 +2,8 @@ use crate::{
     app_config::EngineConfig,
     ecs::{EntityHandle, Scene},
     graphics::{
-        BufferDesc, Pass, PassTextureHandle, PillRenderer, Pipeline, PipelineDesc,
-        RendererTargetDesc, TextureData, WorldQuery,
+        BufferDesc, ComputePipeline, ComputePipelineDesc, Pass, PassTextureHandle, PillRenderer,
+        Pipeline, PipelineDesc, RendererTargetDesc, TextureData, WorldQuery,
     },
     resources::ResourceManager,
 };
@@ -49,8 +49,16 @@ impl PillRenderer for DummyRenderer {
         Ok(())
     }
 
+    fn get_render_size(&self) -> (u32, u32) {
+        (0, 0)
+    }
+
     fn get_surface_size(&self) -> (u32, u32) {
         (0, 0)
+    }
+
+    fn target_generation(&self) -> u64 {
+        0
     }
 
     fn get_device(&self) -> &wgpu::Device {
@@ -61,8 +69,20 @@ impl PillRenderer for DummyRenderer {
         unimplemented!("DummyRenderer has no wgpu Queue")
     }
 
+    fn get_material_buffer(&self) -> &wgpu::Buffer {
+        unimplemented!("DummyRenderer has no material buffer")
+    }
+
     fn get_surface_format(&self) -> wgpu::TextureFormat {
         wgpu::TextureFormat::Rgba8UnormSrgb
+    }
+
+    fn get_hdr_format(&self) -> wgpu::TextureFormat {
+        wgpu::TextureFormat::Rgba16Float
+    }
+
+    fn fast_shader_tier(&self) -> bool {
+        false
     }
 
     fn create_buffer(&mut self, _desc: BufferDesc) -> Result<wgpu::Buffer> {
@@ -73,9 +93,15 @@ impl PillRenderer for DummyRenderer {
         unimplemented!("DummyRenderer has no wgpu Device")
     }
 
+    fn create_compute_pipeline(&mut self, _desc: ComputePipelineDesc) -> Result<ComputePipeline> {
+        unimplemented!("DummyRenderer has no wgpu Device")
+    }
+
     fn create_render_target(&mut self, _desc: RendererTargetDesc) -> Result<PassTextureHandle> {
         Ok(PassTextureHandle::default())
     }
+
+    fn remove_render_target(&mut self, _handle: PassTextureHandle) {}
 
     fn create_depth_texture(&mut self, _label: &str) -> Result<PassTextureHandle> {
         Ok(PassTextureHandle::default())
@@ -95,5 +121,9 @@ impl PillRenderer for DummyRenderer {
 
     fn get_texture_view(&self, _handle: PassTextureHandle) -> Option<wgpu::TextureView> {
         None
+    }
+
+    fn has_texture(&self, _handle: PassTextureHandle) -> bool {
+        false
     }
 }

@@ -1,12 +1,14 @@
 #![allow(clippy::too_many_arguments)]
 use crate::{
     app_config::EngineConfig,
-    ecs::{EntityHandle, Scene},
+    config::MATERIAL_ARRAY_CAPACITY,
+    ecs::{EntityHandle, RenderStateComponent, Scene},
     graphics::{
-        BufferDesc, FrameTarget, Pass, PassPBROpaque, PassTextureHandle, PillRenderer, Pipeline,
-        PipelineDesc, RendererTargetDesc, TargetSize, TextureData, WorldQuery,
+        BufferDesc, ComputePipeline, ComputePipelineDesc, FrameTarget, Pass, PassPBROpaque,
+        PassTextureHandle, PillRenderer, Pipeline, PipelineDesc, RendererTargetDesc, TargetSize,
+        TextureData, WorldQuery,
     },
-    renderer::resources::{RendererMesh, RendererTexture, Vertex},
+    renderer::resources::{PackedMaterial, RendererMesh, RendererTexture, Vertex},
     resources::ResourceManager,
 };
 
@@ -74,7 +76,10 @@ impl PillRenderer for Renderer {
         let frame = match frame {
             Ok(frame) => frame,
             Err(error) => match error {
-                wgpu::SurfaceError::Lost => return Err(RendererError::SurfaceLost.into()),
+                // Outdated: the window changed size since the surface was configured (X11 under Xvfb)
+                wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated => {
+                    return Err(RendererError::SurfaceLost.into())
+                }
                 wgpu::SurfaceError::OutOfMemory => {
                     return Err(RendererError::SurfaceOutOfMemory.into())
                 }
@@ -124,13 +129,21 @@ impl PillRenderer for Renderer {
         timer.record("Submit commands and present frame");
 
         self.state.frame_counter += 1;
-        let capture = self.state.screenshot.as_ref().and_then(|(target, path)| {
-            if self.state.frame_counter == *target {
-                Some(path.clone())
-            } else {
-                None
-            }
-        });
+        // The env-var screenshot on its frame, else a capture the game requested (each path once)
+        let requested = crate::ecs::get_global_component_from::<RenderStateComponent>(globals)
+            .ok()
+            .and_then(|render_state| render_state.capture.clone())
+            .filter(|path| self.state.captured.as_ref() != Some(path));
+        let capture = self
+            .state
+            .screenshot
+            .as_ref()
+            .and_then(|(target, path)| (self.state.frame_counter == *target).then(|| path.clone()))
+            .or(requested.clone())
+            .filter(|_| self.state.copy_src);
+        if requested.is_some() && capture.is_some() {
+            self.state.captured = requested;
+        }
 
         let screenshot_buf = if let Some(ref _path) = capture {
             let w = self.state.surface_configuration.width;
@@ -212,6 +225,10 @@ impl PillRenderer for Renderer {
         Ok(())
     }
 
+    fn get_render_size(&self) -> (u32, u32) {
+        self.state.render_size
+    }
+
     fn get_surface_size(&self) -> (u32, u32) {
         (
             self.state.surface_configuration.width,
@@ -227,8 +244,23 @@ impl PillRenderer for Renderer {
         &self.state.queue
     }
 
+    fn get_material_buffer(&self) -> &wgpu::Buffer {
+        &self.state.material_buffer
+    }
+
     fn get_surface_format(&self) -> wgpu::TextureFormat {
         self.state.color_format
+    }
+
+    fn get_hdr_format(&self) -> wgpu::TextureFormat {
+        self.state.hdr_format
+    }
+
+    fn fast_shader_tier(&self) -> bool {
+        self.state
+            .device
+            .features()
+            .contains(wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP)
     }
 
     fn create_buffer(&mut self, desc: BufferDesc) -> Result<wgpu::Buffer> {
@@ -239,6 +271,27 @@ impl PillRenderer for Renderer {
             mapped_at_creation: false,
         });
         Ok(buffer)
+    }
+
+    fn create_compute_pipeline(&mut self, desc: ComputePipelineDesc) -> Result<ComputePipeline> {
+        // Validation errors (bad WGSL, layout mismatch) as Err, as in create_pipeline
+        #[cfg(not(target_arch = "wasm32"))]
+        self.state
+            .device
+            .push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let pipeline = crate::graphics::build_compute_pipeline(&self.state.device, &desc);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(error) = pollster::block_on(self.state.device.pop_error_scope()) {
+            return Err(format!(
+                "Failed to create compute pipeline {}: {}",
+                desc.label.unwrap_or("<unnamed>"),
+                error
+            )
+            .into());
+        }
+        Ok(pipeline)
     }
 
     fn create_pipeline(&mut self, desc: PipelineDesc) -> Result<Pipeline> {
@@ -305,7 +358,10 @@ impl PillRenderer for Renderer {
                     module: &fs_module,
                     entry_point: Some(desc.ps.entry_func),
                     targets: desc.targets,
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: desc.fragment_constants,
+                        ..Default::default()
+                    },
                 }),
                 primitive: desc.primitive,
                 depth_stencil: desc.depth_stencil,
@@ -331,12 +387,14 @@ impl PillRenderer for Renderer {
     }
 
     fn create_render_target(&mut self, desc: RendererTargetDesc) -> Result<PassTextureHandle> {
-        let (width, height) = match desc.size {
-            TargetSize::Surface => (
-                self.state.surface_configuration.width,
-                self.state.surface_configuration.height,
-            ),
-            TargetSize::Fixed(width, height) => (width, height),
+        let divisor = match desc.size {
+            TargetSize::Surface => Some(1),
+            TargetSize::SurfaceDivisor(divisor) => Some(divisor.max(1)),
+            TargetSize::Fixed(..) => None,
+        };
+        let (width, height) = match (desc.size, divisor) {
+            (TargetSize::Fixed(width, height), _) => (width, height),
+            (_, divisor) => divided_size(self.state.render_size, divisor.unwrap_or(1)),
         };
         let texture = RendererTexture::new_render_target(
             &self.state.device,
@@ -346,24 +404,29 @@ impl PillRenderer for Renderer {
             desc.format,
         )?;
         let handle = self.state.pass_textures.insert(texture);
-        if let TargetSize::Surface = desc.size {
+        if let Some(divisor) = divisor {
             self.state.surface_targets.push((
                 handle,
                 SurfaceTarget::Color {
                     name: desc.name,
                     format: desc.format,
+                    divisor,
                 },
             ));
         }
         Ok(handle)
     }
 
+    fn remove_render_target(&mut self, handle: PassTextureHandle) {
+        self.state.pass_textures.remove(handle);
+        self.state
+            .surface_targets
+            .retain(|(target, _)| *target != handle);
+    }
+
     fn create_depth_texture(&mut self, label: &str) -> Result<PassTextureHandle> {
-        let texture = RendererTexture::new_depth_texture(
-            &self.state.device,
-            &self.state.surface_configuration,
-            label,
-        )?;
+        let (width, height) = self.state.render_size;
+        let texture = RendererTexture::new_depth_texture(&self.state.device, width, height, label)?;
         let handle = self.state.pass_textures.insert(texture);
         self.state.surface_targets.push((
             handle,
@@ -417,11 +480,19 @@ impl PillRenderer for Renderer {
         Ok(self.state.pass_textures.insert(texture))
     }
 
+    fn target_generation(&self) -> u64 {
+        self.state.target_generation
+    }
+
     fn get_texture_view(&self, handle: PassTextureHandle) -> Option<wgpu::TextureView> {
         self.state.pass_textures.get(handle).map(|t| {
             t.texture
                 .create_view(&wgpu::TextureViewDescriptor::default())
         })
+    }
+
+    fn has_texture(&self, handle: PassTextureHandle) -> bool {
+        self.state.pass_textures.get(handle).is_some()
     }
 }
 
@@ -430,6 +501,7 @@ enum SurfaceTarget {
     Color {
         name: String,
         format: wgpu::TextureFormat,
+        divisor: u32,
     },
     Depth {
         name: String,
@@ -444,17 +516,32 @@ pub struct State {
     queue: wgpu::Queue,
     surface_configuration: wgpu::SurfaceConfiguration,
     color_format: wgpu::TextureFormat,
+    /// Scene HDR color format: Rg11b10Ufloat, Rgba16Float without the feature
+    hdr_format: wgpu::TextureFormat,
+    /// GPU material array, written by `Material` (renderer_material.rs `PackedMaterial`)
+    material_buffer: wgpu::Buffer,
     passes: Vec<Box<dyn Pass>>,
     window: Arc<winit::window::Window>,
     // Optional frame capture: (target_frame, output_path). Set via PILL_SCREENSHOT env var.
     screenshot: Option<(u32, String)>,
+    // The swapchain can be copied from (captures need it), and the last game-requested capture path
+    copy_src: bool,
+    captured: Option<String>,
     frame_counter: u32,
+    // Bumped when resize rebuilds the surface-sized targets
+    target_generation: u64,
+    // Size of TargetSize::Surface targets: the surface in logical pixels (physical ÷ scale factor),
+    // so HiDPI displays don't render 4× the pixels; the swapchain pass upscales
+    render_size: (u32, u32),
+    // Config RENDER_PHYSICAL_PIXELS: render at the surface's physical size instead
+    render_physical_pixels: bool,
 }
 
 impl State {
     async fn new(window: Arc<winit::window::Window>, config: EngineConfig) -> Result<Self> {
         let window_width = config.get_int("WINDOW_WIDTH")? as u32;
         let window_height = config.get_int("WINDOW_HEIGHT")? as u32;
+        let render_physical_pixels = config.get_bool("RENDER_PHYSICAL_PIXELS").unwrap_or(false);
         let window_size = winit::dpi::PhysicalSize::new(window_width, window_height);
 
         // Create wgpu instance and window surface
@@ -498,22 +585,55 @@ impl State {
         info!(LogContext::Rendering => "Using GPU: {} ({:?})", info.name, info.backend);
 
         let (device, queue) = {
-            let mut wanted =
-                wgpu::Features::DEPTH_CLIP_CONTROL | wgpu::Features::FLOAT32_FILTERABLE;
-            // Debug switch to exercise the Rgba16Float fallback on hardware that has the feature
+            // BC block compression: cooked BC7 material textures (RTEX v5)
+            let mut wanted = wgpu::Features::DEPTH_CLIP_CONTROL
+                | wgpu::Features::FLOAT32_FILTERABLE
+                | wgpu::Features::TEXTURE_COMPRESSION_BC
+                | wgpu::Features::RG11B10UFLOAT_RENDERABLE
+                | wgpu::Features::SHADER_F16;
+            // Debug switches to exercise the Rgba16Float fallbacks on hardware that has the features
             if cfg!(debug_assertions) && std::env::var("PILL_FORCE_NO_F32_FILTER").is_ok() {
                 wanted.remove(wgpu::Features::FLOAT32_FILTERABLE);
+            }
+            if cfg!(debug_assertions) && std::env::var("PILL_FORCE_NO_RG11B10").is_ok() {
+                wanted.remove(wgpu::Features::RG11B10UFLOAT_RENDERABLE);
+            }
+            // Subgroup builtins: native only, the WGSL is compiled without `enable subgroups;`,
+            // which browsers require (hlsl_to_wgsl.rs)
+            if cfg!(not(target_arch = "wasm32")) {
+                wanted |= wgpu::Features::SUBGROUP;
+            }
+            if cfg!(debug_assertions) && std::env::var("PILL_FORCE_NO_F16").is_ok() {
+                wanted.remove(wgpu::Features::SHADER_F16);
+            }
+            if cfg!(debug_assertions) && std::env::var("PILL_FORCE_NO_SUBGROUP").is_ok() {
+                wanted.remove(wgpu::Features::SUBGROUP);
             }
             let features = wanted & adapter.features();
             if !features.contains(wgpu::Features::FLOAT32_FILTERABLE) {
                 info!(LogContext::Rendering => "FLOAT32_FILTERABLE unavailable: float textures use Rgba16Float");
             }
+            if !features.contains(wgpu::Features::SHADER_F16 | wgpu::Features::SUBGROUP) {
+                info!(LogContext::Rendering => "SHADER_F16 or SUBGROUP unavailable: PBR lighting uses the baseline shader tier (32-bit floats)");
+            }
+            if !features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+                info!(LogContext::Rendering => "RG11B10UFLOAT_RENDERABLE unavailable: scene HDR targets use Rgba16Float");
+            }
+
+            // Buffer sizes up to what the adapter allows: large scenes' vertex buffers and the
+            // DDGI BVH (48 B per triangle) outgrow the 256 MB / 128 MB defaults
+            let adapter_limits = adapter.limits();
+            let limits = wgpu::Limits {
+                max_buffer_size: adapter_limits.max_buffer_size,
+                max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+                ..wgpu::Limits::default()
+            };
 
             adapter
                 .request_device(&wgpu::DeviceDescriptor {
                     label: None,
                     required_features: features,
-                    required_limits: wgpu::Limits::default(),
+                    required_limits: limits,
                     memory_hints: wgpu::MemoryHints::default(),
                     trace: wgpu::Trace::default(),
                 })
@@ -523,6 +643,7 @@ impl State {
                 })?
         };
 
+        let copy_src;
         let mut screenshot = std::env::var("PILL_SCREENSHOT").ok().map(|s| {
             let frame = std::env::var("PILL_SCREENSHOT_FRAME")
                 .ok()
@@ -532,22 +653,37 @@ impl State {
         });
 
         // Configure swap chain format and present mode
+        let hdr_format = if device
+            .features()
+            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+        {
+            wgpu::TextureFormat::Rg11b10Ufloat
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+
+        let material_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("material_array"),
+            size: (MATERIAL_ARRAY_CAPACITY * std::mem::size_of::<PackedMaterial>()) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let (surface_configuration, color_format) = {
             let preferred_format = wgpu::TextureFormat::Rgba8UnormSrgb;
             let surface_capabilities = surface.get_capabilities(&adapter);
 
-            // Screenshots copy the swapchain image, which needs COPY_SRC; request it only then
+            // Screenshots and captures copy the swapchain image, which needs COPY_SRC (native only)
             let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
-            if screenshot.is_some() {
-                if surface_capabilities
+            copy_src = cfg!(not(target_arch = "wasm32"))
+                && surface_capabilities
                     .usages
-                    .contains(wgpu::TextureUsages::COPY_SRC)
-                {
-                    usage |= wgpu::TextureUsages::COPY_SRC;
-                } else {
-                    info!(LogContext::Rendering => "PILL_SCREENSHOT ignored: surface does not support COPY_SRC");
-                    screenshot = None;
-                }
+                    .contains(wgpu::TextureUsages::COPY_SRC);
+            if copy_src {
+                usage |= wgpu::TextureUsages::COPY_SRC;
+            } else if screenshot.is_some() {
+                info!(LogContext::Rendering => "PILL_SCREENSHOT ignored: surface does not support COPY_SRC");
+                screenshot = None;
             }
 
             #[cfg(target_arch = "wasm32")]
@@ -603,6 +739,11 @@ impl State {
         };
 
         let pass_textures = PillSlotMap::with_capacity_and_key(10);
+        let render_size = logical_size(
+            surface_configuration.width,
+            surface_configuration.height,
+            render_scale_factor(&window, render_physical_pixels),
+        );
 
         Ok(Self {
             pass_textures,
@@ -612,33 +753,54 @@ impl State {
             queue,
             surface_configuration,
             color_format,
+            hdr_format,
+            material_buffer,
             passes: Vec::new(),
             window,
             screenshot,
+            copy_src,
+            captured: None,
             frame_counter: 0,
+            target_generation: 0,
+            render_size,
+            render_physical_pixels,
         })
     }
 
     fn resize(&mut self, new_window_size: winit::dpi::PhysicalSize<u32>) {
         if new_window_size.width > 0 && new_window_size.height > 0 {
+            self.target_generation += 1;
             self.surface_configuration.width = new_window_size.width;
             self.surface_configuration.height = new_window_size.height;
             self.surface
                 .configure(&self.device, &self.surface_configuration);
+            self.render_size = logical_size(
+                new_window_size.width,
+                new_window_size.height,
+                render_scale_factor(&self.window, self.render_physical_pixels),
+            );
 
             // Passes look target views up every frame, so replacing the textures in place is enough
             for (handle, target) in &self.surface_targets {
                 let texture = match target {
-                    SurfaceTarget::Color { name, format } => RendererTexture::new_render_target(
-                        &self.device,
+                    SurfaceTarget::Color {
                         name,
-                        new_window_size.width,
-                        new_window_size.height,
-                        *format,
-                    ),
+                        format,
+                        divisor,
+                    } => {
+                        let (width, height) = divided_size(self.render_size, *divisor);
+                        RendererTexture::new_render_target(
+                            &self.device,
+                            name,
+                            width,
+                            height,
+                            *format,
+                        )
+                    }
                     SurfaceTarget::Depth { name } => RendererTexture::new_depth_texture(
                         &self.device,
-                        &self.surface_configuration,
+                        self.render_size.0,
+                        self.render_size.1,
                         name,
                     ),
                 };
@@ -652,6 +814,26 @@ impl State {
             }
         }
     }
+}
+
+/// `(width, height)` divided by `divisor`, at least 1×1.
+fn divided_size((width, height): (u32, u32), divisor: u32) -> (u32, u32) {
+    ((width / divisor).max(1), (height / divisor).max(1))
+}
+
+/// The window's scale factor, or 1 when rendering at physical pixels.
+fn render_scale_factor(window: &winit::window::Window, physical_pixels: bool) -> f64 {
+    if physical_pixels {
+        1.0
+    } else {
+        window.scale_factor()
+    }
+}
+
+/// Physical size ÷ scale factor, at least 1×1.
+fn logical_size(width: u32, height: u32, scale_factor: f64) -> (u32, u32) {
+    let scale = |pixels: u32| ((pixels as f64 / scale_factor.max(1.0)).round() as u32).max(1);
+    (scale(width), scale(height))
 }
 
 /// Converts little-endian f32 texels to little-endian f16 (Rgba32Float → Rgba16Float data).

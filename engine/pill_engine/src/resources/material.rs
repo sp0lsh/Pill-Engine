@@ -9,6 +9,7 @@ use crate::{
 
 #[cfg(not(feature = "headless"))]
 use crate::{
+    config::MATERIAL_ARRAY_CAPACITY,
     graphics::RendererTextureHandle,
     renderer::resources::{MaterialParams, MaterialTextures, RendererMaterial, RendererTexture},
     resources::{ResourceManager, Texture},
@@ -61,6 +62,21 @@ pill_core::define_new_pill_slotmap_key! {
     pub struct MaterialHandle;
 }
 
+/// How a material's opacity (times the albedo alpha) is applied.
+/// The discriminants are the shader's `MaterialParams::blend_mode` values (include/material.hlsl).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BlendMode {
+    /// Opacity < 1: alpha-blended by the translucent PBR pass; else opaque.
+    #[default]
+    Alpha = 0,
+    /// Added on top of what is behind (glows, light shafts), scaled by opacity; no depth write.
+    Additive = 1,
+    /// Screen-door transparency in the opaque pass: a per-pixel hash discards a fraction
+    /// 1 − opacity of the pixels; sorted with the opaque surfaces and casts full shadows.
+    Dithered = 2,
+}
+
 /// Physically based (metallic-roughness) material. Built by value before `add_resource`;
 /// after that, use the `set_*` methods so changes reach the GPU.
 #[readonly::make]
@@ -75,6 +91,28 @@ pub struct Material {
     pub roughness: f32,
     #[readonly]
     pub emissive: Color,
+    /// Clear-coat layer strength (0 = none, 1 = full dielectric coat over the base).
+    #[readonly]
+    pub clearcoat: f32,
+    /// Perceptual roughness of the clear-coat layer.
+    #[readonly]
+    pub clearcoat_roughness: f32,
+    /// 1 = opaque; below 1 the material is alpha-blended (times the albedo texture's alpha) by the
+    /// translucent PBR pass of `PassChain::PostFx`.
+    #[readonly]
+    pub opacity: f32,
+    /// Alpha test (glTF `MASK`): texels with albedo alpha below it are discarded, also in shadow
+    /// maps. 0 = off.
+    #[readonly]
+    pub alpha_cutoff: f32,
+    /// Both faces drawn (no back-face culling); back faces are lit with the flipped normal.
+    #[readonly]
+    pub double_sided: bool,
+    #[readonly]
+    pub blend_mode: BlendMode,
+    /// The normal map's green channel points down (DirectX convention) instead of up (glTF).
+    #[readonly]
+    pub directx_normals: bool,
     #[readonly]
     pub albedo_texture: Option<TextureHandle>,
     #[readonly]
@@ -95,6 +133,13 @@ impl Material {
             metallic: 0.0,
             roughness: 0.5,
             emissive: Color::new(0.0, 0.0, 0.0),
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+            opacity: 1.0,
+            alpha_cutoff: 0.0,
+            double_sided: false,
+            blend_mode: BlendMode::Alpha,
+            directx_normals: false,
             albedo_texture: None,
             normal_texture: None,
             metallic_roughness_texture: None,
@@ -125,6 +170,38 @@ impl Material {
     /// so a black albedo plus an emissive color gives an unlit look.
     pub fn emissive(mut self, color: Color) -> Self {
         self.emissive = color;
+        self
+    }
+
+    /// Clear coat: a thin glossy dielectric layer on top (car paint, lacquer). `weight` 0 disables it.
+    pub fn clearcoat(mut self, weight: f32, roughness: f32) -> Self {
+        self.clearcoat = weight.clamp(0.0, 1.0);
+        self.clearcoat_roughness = roughness.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn blend_mode(mut self, blend_mode: BlendMode) -> Self {
+        self.blend_mode = blend_mode;
+        self
+    }
+
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn alpha_cutoff(mut self, cutoff: f32) -> Self {
+        self.alpha_cutoff = cutoff.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn double_sided(mut self, double_sided: bool) -> Self {
+        self.double_sided = double_sided;
+        self
+    }
+
+    pub fn directx_normals(mut self, directx_normals: bool) -> Self {
+        self.directx_normals = directx_normals;
         self
     }
 
@@ -167,6 +244,22 @@ impl Material {
 
     pub fn set_emissive(&mut self, color: Color) {
         self.emissive = color;
+        self.post_deferred_update_request(DEFERRED_REQUEST_VARIANT_PARAMETERS);
+    }
+
+    pub fn set_clearcoat(&mut self, weight: f32, roughness: f32) {
+        self.clearcoat = weight.clamp(0.0, 1.0);
+        self.clearcoat_roughness = roughness.clamp(0.0, 1.0);
+        self.post_deferred_update_request(DEFERRED_REQUEST_VARIANT_PARAMETERS);
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self.post_deferred_update_request(DEFERRED_REQUEST_VARIANT_PARAMETERS);
+    }
+
+    pub fn set_blend_mode(&mut self, blend_mode: BlendMode) {
+        self.blend_mode = blend_mode;
         self.post_deferred_update_request(DEFERRED_REQUEST_VARIANT_PARAMETERS);
     }
 
@@ -214,6 +307,13 @@ impl Material {
             roughness: self.roughness,
             emissive: [self.emissive.x, self.emissive.y, self.emissive.z],
             metallic: self.metallic,
+            clearcoat: self.clearcoat,
+            clearcoat_roughness: self.clearcoat_roughness,
+            opacity: self.opacity,
+            alpha_cutoff: self.alpha_cutoff,
+            normal_y_sign: if self.directx_normals { -1.0 } else { 1.0 },
+            double_sided: self.double_sided as u32 as f32,
+            blend_mode: self.blend_mode,
         }
     }
 
@@ -289,7 +389,6 @@ pub(crate) fn set_renderer_textures(
     let bind_group = RendererMaterial::create_textures_bind_group(
         engine.renderer.get_device(),
         &engine.resource_manager,
-        name,
         textures,
     )?;
     engine
@@ -322,15 +421,30 @@ impl Resource for Material {
         #[cfg(not(feature = "headless"))]
         {
             let textures = self.renderer_textures(&engine.resource_manager)?;
+            let parameters = self.renderer_parameters();
             let renderer_material = RendererMaterial::new(
                 engine.renderer.get_device(),
-                engine.renderer.get_queue(),
                 &engine.resource_manager,
                 &self.name,
-                &self.renderer_parameters(),
+                &parameters,
                 &textures,
             )?;
-            engine.resource_manager.add_resource(renderer_material)?;
+            let (handle, renderer_material) =
+                engine.resource_manager.add_resource(renderer_material)?;
+            let index = handle.data().index;
+            if index as usize >= MATERIAL_ARRAY_CAPACITY {
+                return Err(format!(
+                    "Material {} slot {index} exceeds the material array capacity {MATERIAL_ARRAY_CAPACITY}",
+                    self.name
+                )
+                .into());
+            }
+            renderer_material.write_parameters(
+                engine.renderer.get_queue(),
+                engine.renderer.get_material_buffer(),
+                index,
+                &parameters,
+            );
         }
 
         Ok(())
@@ -345,10 +459,23 @@ impl Resource for Material {
         match request {
             DEFERRED_REQUEST_VARIANT_PARAMETERS => {
                 #[cfg(not(feature = "headless"))]
-                engine
-                    .resource_manager
-                    .get_resource_by_name::<RendererMaterial>(&self.name)?
-                    .write_parameters(engine.renderer.get_queue(), &self.renderer_parameters());
+                {
+                    let index = engine
+                        .resource_manager
+                        .get_resource_handle::<RendererMaterial>(&self.name)?
+                        .data()
+                        .index;
+                    let parameters = self.renderer_parameters();
+                    engine
+                        .resource_manager
+                        .get_resource_by_name_mut::<RendererMaterial>(&self.name)?
+                        .write_parameters(
+                            engine.renderer.get_queue(),
+                            engine.renderer.get_material_buffer(),
+                            index,
+                            &parameters,
+                        );
+                }
             }
             DEFERRED_REQUEST_VARIANT_TEXTURES => {
                 #[cfg(not(feature = "headless"))]

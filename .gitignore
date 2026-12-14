@@ -11,9 +11,16 @@ engine/target_*
 
 *.log
 *.wgsl
+*.wgsl.d
+*.reflect.json
 
 *.cooked_mesh
 *.cooked_tex
+*.cooked.wav
 *.glb
 *.hdr
 asset_dag.svg
+.pill_assets_cache
+
+# Workspace placeholder member (see engine/Cargo.toml); resolves cargo at rest
+/engine/NO_PATH/

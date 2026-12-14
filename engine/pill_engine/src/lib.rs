@@ -62,22 +62,25 @@ macro_rules! define_global_component {
 pub mod game {
     pub use crate::{
         ecs::{
-            CameraAspectRatio, CameraComponent, Component, ComponentStorage, EntityHandle,
-            GamepadAxis, GamepadButton, GlobalComponent, GlobalComponentStorage, InputComponent,
-            MeshRenderingComponent, PlayerId, RenderStateComponent, SceneHandle, TimeComponent,
-            Tonemap, TransformComponent, UpdatePhase,
+            AutoExposure, Bloom, CameraAspectRatio, CameraComponent, Component, ComponentStorage,
+            DebugView, DepthOfField, DirectionalLight, EntityHandle, GamepadAxis, GamepadButton,
+            Gi, GlobalComponent, GlobalComponentStorage, InputComponent, Lens, LightComponent,
+            LightType, MeshRenderingComponent, PassChain, PlayerId, PunctualLights,
+            RenderStateComponent, SceneHandle, Shadow, SkeletalAnimationComponent,
+            SkeletalModelHandle, Ssao, Ssr, TimeComponent, Tonemap, TransformComponent,
+            UpdatePhase,
         },
         engine::{Engine, KeyboardKey, MouseButton, PillGame},
         graphics::PassTextureHandle,
         resources::{
-            Material, MaterialHandle, Mesh, MeshHandle, Resource, ResourceLoader, ResourceStorage,
-            Texture, TextureHandle, TextureType,
+            BlendMode, Material, MaterialHandle, Mesh, MeshData, MeshHandle, MeshVertex, Resource,
+            ResourceLoader, ResourceStorage, Texture, TextureHandle, TextureType,
         },
     };
 
     // Game-defined render passes (Engine::add_render_pass)
     pub use crate::{
-        config::{DEPTH_TARGET_FORMAT, HDR_TARGET_FORMAT},
+        config::DEPTH_TARGET_FORMAT,
         graphics::{
             camera_forward, camera_view_projection, BufferDesc, FrameTarget, Pass, PillRenderer,
             Pipeline, PipelineDesc, RendererTargetDesc, ShaderDesc, TargetSize, WorldQuery,
@@ -90,7 +93,7 @@ pub mod game {
     #[cfg(not(target_arch = "wasm32"))]
     pub use crate::{
         ecs::{AudioListenerComponent, AudioManagerComponent, AudioSourceComponent, SoundType},
-        resources::Sound,
+        resources::{Sound, SoundHandle},
     };
 
     #[cfg(feature = "physics")]
@@ -103,6 +106,24 @@ pub mod game {
     pub use crate::ecs::EguiComponent;
     #[cfg(feature = "ui")]
     pub use egui;
+
+    #[cfg(feature = "gltf_loading")]
+    pub use crate::resources::{
+        gltf_image_kinds, gltf_resource_uris, parse_gltf_scene, CookedImages, GltfAlphaMode,
+        GltfMaterialData, GltfMeshData, GltfResourceUris, GltfSceneData, GltfTextureData,
+    };
+    // CPU skeletal skinning (glTF skins + animations), the correctness baseline
+    #[cfg(feature = "gltf_loading")]
+    pub use pill_assets::{
+        gltf_skin::{parse_gltf_skinned, GltfSkinnedData},
+        skinning,
+    };
+    // Quake `.map` levels → scene data + lights, sky, fog, spawns
+    #[cfg(feature = "quake_map_loading")]
+    pub use pill_assets::{quake_map, quake_mdl, quake_player};
+    // IBL bake, shared with the build-time cooker (lives in pill_assets, surfaced here for games).
+    #[cfg(feature = "ibl_bake")]
+    pub use pill_assets::ibl;
 
     extern crate pill_core;
     pub use pill_core::{

@@ -6,18 +6,14 @@ use crate::{
     resources::{Material, Resource, ResourceLoader, ResourceStorage},
 };
 
+use std::borrow::Cow;
+
 use pill_core::{get_type_name, ErrorContext, PillSlotMapKey, PillStyle, PillTypeMapKey, Result};
 pill_core::define_new_pill_slotmap_key! {
     pub struct TextureHandle;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TextureType {
-    Color,
-    Normal,
-    MetallicRoughness,
-    Emissive,
-}
+pub use pill_assets::TextureType;
 
 #[readonly::make]
 pub struct Texture {
@@ -27,6 +23,9 @@ pub struct Texture {
     pub resource_loader: ResourceLoader,
     #[readonly]
     pub texture_type: TextureType,
+    /// Mean linear RGB of a color texture, measured at load (diffuse GI uses it as the surface
+    /// albedo at ray hits).
+    pub(crate) average_color: Option<[f32; 3]>,
 }
 
 impl Texture {
@@ -35,26 +34,35 @@ impl Texture {
             name: name.to_string(),
             resource_loader,
             texture_type,
+            average_color: None,
         }
     }
 
     pub fn from_bytes(name: &str, texture_type: TextureType, bytes: &[u8]) -> Self {
+        Self::from_bytes_owned(name, texture_type, bytes.to_vec())
+    }
+
+    /// Like `from_bytes`, taking ownership so large runtime-decoded textures aren't copied.
+    pub fn from_bytes_owned(name: &str, texture_type: TextureType, bytes: Vec<u8>) -> Self {
         Self::new(
             name,
             texture_type,
-            ResourceLoader::Bytes(bytes.to_vec().into_boxed_slice()),
+            ResourceLoader::Bytes(bytes.into_boxed_slice()),
         )
     }
 }
 
 /// Decoded `.cooked_tex`: b"RTEX" | u32 version | u32 width | u32 height (LE); v1 sRGB RGBA8,
-/// v2 Rgba32Float, v4 u32 mip_count + Rgba32Float mips (see pill_assets `util/rtex.rs`).
+/// v2 Rgba32Float, v4 u32 mip_count + Rgba32Float mips, v5 u32 flags (bit 0 = sRGB) + f32×3
+/// average linear color + u32 mip_count + BC7 mips (see pill_assets `util/rtex.rs`).
 pub(crate) struct CookedTexture<'a> {
     pub(crate) version: u32,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) format: wgpu::TextureFormat,
     pub(crate) mips: Vec<&'a [u8]>,
+    /// v5: mean linear color stored by the cooker.
+    pub(crate) average_color: Option<[f32; 3]>,
 }
 
 pub(crate) fn parse_cooked_tex(bytes: &[u8]) -> Result<CookedTexture<'_>> {
@@ -66,10 +74,12 @@ pub(crate) fn parse_cooked_tex(bytes: &[u8]) -> Result<CookedTexture<'_>> {
     }
     let read_u32 =
         |offset: usize| u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
+    let read_f32 = |offset: usize| f32::from_bits(read_u32(offset));
     let version = read_u32(4);
     let width = read_u32(8);
     let height = read_u32(12);
 
+    let mut average_color = None;
     let (format, mip_count, data_offset) = match version {
         1 => (wgpu::TextureFormat::Rgba8UnormSrgb, 1, 16),
         2 => (wgpu::TextureFormat::Rgba32Float, 1, 16),
@@ -78,6 +88,18 @@ pub(crate) fn parse_cooked_tex(bytes: &[u8]) -> Result<CookedTexture<'_>> {
                 return Err(invalid("truncated v4 header"));
             }
             (wgpu::TextureFormat::Rgba32Float, read_u32(16), 20)
+        }
+        5 => {
+            if bytes.len() < 36 {
+                return Err(invalid("truncated v5 header"));
+            }
+            average_color = Some([read_f32(20), read_f32(24), read_f32(28)]);
+            let format = if read_u32(16) & 1 != 0 {
+                wgpu::TextureFormat::Bc7RgbaUnormSrgb
+            } else {
+                wgpu::TextureFormat::Bc7RgbaUnorm
+            };
+            (format, read_u32(32), 36)
         }
         other => return Err(invalid(&format!("unsupported version {other}"))),
     };
@@ -91,14 +113,15 @@ pub(crate) fn parse_cooked_tex(bytes: &[u8]) -> Result<CookedTexture<'_>> {
             "invalid mip count {mip_count} for {width}x{height}"
         )));
     }
-    let bytes_per_texel = format.block_copy_size(None).unwrap() as usize;
-
     let mut mips = Vec::with_capacity(mip_count as usize);
     let mut offset: usize = data_offset;
     for mip in 0..mip_count {
-        let mip_data = ((width >> mip).max(1) as usize)
-            .checked_mul((height >> mip).max(1) as usize)
-            .and_then(|texels| texels.checked_mul(bytes_per_texel))
+        let (blocks_x, blocks_y, block_bytes) =
+            crate::graphics::mip_copy_layout(format, width, height, mip)
+                .expect("RTEX formats have a block size");
+        let mip_data = (blocks_x as usize)
+            .checked_mul(blocks_y as usize)
+            .and_then(|blocks| blocks.checked_mul(block_bytes as usize))
             .and_then(|mip_bytes| offset.checked_add(mip_bytes))
             .and_then(|end| bytes.get(offset..end))
             .ok_or_else(|| invalid("pixel data shorter than header declares"))?;
@@ -112,24 +135,41 @@ pub(crate) fn parse_cooked_tex(bytes: &[u8]) -> Result<CookedTexture<'_>> {
         height,
         format,
         mips,
+        average_color,
     })
 }
 
-/// Material textures are RGBA8; float RTEX files are environment/IBL maps for
-/// `Engine::load_cooked_texture`.
-fn decode_cooked_tex(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
-    let cooked = parse_cooked_tex(bytes)?;
-    if cooked.version != 1 {
-        return Err(pill_core::PillError::from(format!(
-            "RTEX v{} is a float texture; load it with Engine::load_cooked_texture into RenderStateComponent",
-            cooked.version
-        )));
+/// Mean linear RGB of sRGB RGBA8 pixels weighted by alpha (the color of what is visible, not of
+/// cut-out texels), from at most ~64k evenly strided samples; white when fully transparent.
+/// Computed for every Color texture, emissive maps included (the type does not tell them apart).
+fn average_srgb8_color(rgba: &[u8]) -> [f32; 3] {
+    let pixel_count = rgba.len() / 4;
+    let stride = pixel_count.div_ceil(65_536).max(1);
+    let to_linear = |byte: u8| {
+        let value = byte as f32 / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut sum = [0.0f64; 3];
+    let mut weight = 0.0f64;
+    for pixel in rgba.chunks_exact(4).step_by(stride) {
+        let alpha = pixel[3] as f64 / 255.0;
+        for (channel, total) in sum.iter_mut().enumerate() {
+            *total += to_linear(pixel[channel]) as f64 * alpha;
+        }
+        weight += alpha;
     }
-    Ok((cooked.mips[0].to_vec(), cooked.width, cooked.height))
+    if weight <= 0.0 {
+        return [1.0; 3];
+    }
+    sum.map(|total| (total / weight) as f32)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+fn decode_png(bytes: &[u8]) -> Result<(Cow<'static, [u8]>, u32, u32)> {
     let decoder = png::Decoder::new(bytes);
     let mut reader = decoder
         .read_info()
@@ -158,7 +198,7 @@ fn decode_png(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
             return Err(e);
         }
     };
-    Ok((rgba, width, height))
+    Ok((Cow::Owned(rgba), width, height))
 }
 
 impl PillTypeMapKey for Texture {
@@ -179,30 +219,28 @@ impl Resource for Texture {
             get_type_name::<Self>().specific_object_style()
         );
 
-        // Create new renderer texture resource
-        let (rgba, width, height) = match &self.resource_loader {
+        // Source bytes: the mounted asset pack, a cooked file on disk, a PNG, or the loader's bytes
+        let source: Cow<'_, [u8]> = match &self.resource_loader {
             ResourceLoader::Path(path) => {
                 let base = engine.game_resources_directory_path.join(path);
                 let cooked_tex_path = base.with_extension("cooked_tex");
-                if cooked_tex_path.exists() {
-                    let bytes =
-                        std::fs::read(&cooked_tex_path).map_err(|e| -> pill_core::PillError {
+                // The mounted asset pack wins over the cooked file on disk
+                if let Some(bytes) = engine.packed_asset(&path.with_extension("cooked_tex")) {
+                    bytes
+                } else if cooked_tex_path.exists() {
+                    Cow::Owned(std::fs::read(&cooked_tex_path).map_err(
+                        |e| -> pill_core::PillError {
                             format!("Failed to read texture {cooked_tex_path:?}: {e}").into()
-                        })?;
-                    decode_cooked_tex(&bytes)?
+                        },
+                    )?)
                 } else {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
                         // Check if path to asset is correct
                         pill_core::validate_asset_path(&base, &["png", "cooked_tex"])?;
-                        let bytes = std::fs::read(&base).map_err(|e| -> pill_core::PillError {
+                        Cow::Owned(std::fs::read(&base).map_err(|e| -> pill_core::PillError {
                             format!("Failed to read texture {base:?}: {e}").into()
-                        })?;
-                        if base.extension().map(|e| e == "cooked_tex").unwrap_or(false) {
-                            decode_cooked_tex(&bytes)?
-                        } else {
-                            decode_png(&bytes)?
-                        }
+                        })?)
                     }
                     #[cfg(target_arch = "wasm32")]
                     {
@@ -213,38 +251,86 @@ impl Resource for Texture {
                     }
                 }
             }
-            ResourceLoader::Bytes(bytes) => {
-                if bytes.starts_with(b"RTEX") {
-                    decode_cooked_tex(bytes)?
-                } else {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        decode_png(bytes)?
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        return Err(pill_core::PillError::from(
-                            "Texture::from_bytes on wasm requires pre-converted COOKED_TEX format",
-                        ));
-                    }
-                }
-            }
+            ResourceLoader::Bytes(bytes) => Cow::Borrowed(&bytes[..]),
         };
 
-        // Create renderer texture resource
+        // Material textures are RGBA8 (PNG or RTEX v1, mips built here) or BC7 with mips (RTEX
+        // v5); float RTEX files are environment/IBL maps for `Engine::load_cooked_texture`
+        #[cfg_attr(feature = "headless", allow(unused_variables))]
+        let renderer_texture = if source.starts_with(b"RTEX") {
+            let cooked = parse_cooked_tex(&source)?;
+            match cooked.version {
+                1 => {
+                    let rgba = cooked.mips[0];
+                    if self.texture_type == TextureType::Color {
+                        self.average_color = Some(average_srgb8_color(rgba));
+                    }
+                    #[cfg(not(feature = "headless"))]
+                    RendererTexture::new_texture(
+                        engine.renderer.get_device(),
+                        engine.renderer.get_queue(),
+                        &self.name,
+                        rgba,
+                        cooked.width,
+                        cooked.height,
+                        self.texture_type,
+                    )
+                    .context(error_message)?
+                }
+                5 => {
+                    if self.texture_type == TextureType::Color {
+                        self.average_color = cooked.average_color;
+                    }
+                    #[cfg(not(feature = "headless"))]
+                    RendererTexture::new_bc7_texture(
+                        engine.renderer.get_device(),
+                        engine.renderer.get_queue(),
+                        &self.name,
+                        (cooked.width, cooked.height),
+                        cooked.format == wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+                        &cooked.mips,
+                    )
+                    .context(error_message)?
+                }
+                other => {
+                    return Err(pill_core::PillError::from(format!(
+                        "RTEX v{other} is a float texture; load it with Engine::load_cooked_texture into RenderStateComponent"
+                    )))
+                }
+            }
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (rgba, width, height) = decode_png(&source)?;
+                if self.texture_type == TextureType::Color {
+                    self.average_color = Some(average_srgb8_color(&rgba));
+                }
+                #[cfg(not(feature = "headless"))]
+                RendererTexture::new_texture(
+                    engine.renderer.get_device(),
+                    engine.renderer.get_queue(),
+                    &self.name,
+                    &rgba,
+                    width,
+                    height,
+                    self.texture_type,
+                )
+                .context(error_message)?
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                return Err(pill_core::PillError::from(
+                    "Texture::from_bytes on wasm requires pre-converted COOKED_TEX format",
+                ));
+            }
+        };
+        drop(source);
         #[cfg(not(feature = "headless"))]
-        {
-            let renderer_texture = RendererTexture::new_texture(
-                engine.renderer.get_device(),
-                engine.renderer.get_queue(),
-                &self.name,
-                &rgba,
-                width,
-                height,
-                self.texture_type,
-            )
-            .context(error_message)?;
-            engine.resource_manager.add_resource(renderer_texture)?;
+        engine.resource_manager.add_resource(renderer_texture)?;
+
+        // The pixels live on the GPU now; nothing reads the source bytes again
+        if let ResourceLoader::Bytes(bytes) = &mut self.resource_loader {
+            *bytes = Box::default();
         }
 
         Ok(())
@@ -286,7 +372,16 @@ impl Resource for Texture {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_cooked_tex;
+    use super::{average_srgb8_color, parse_cooked_tex};
+
+    #[test]
+    fn average_color_half_transparent_texture_averages_opaque_texels_only() {
+        // Opaque red and fully transparent white texels
+        let pixels = [255, 0, 0, 255, 255, 255, 255, 0].repeat(8);
+        let [r, g, b] = average_srgb8_color(&pixels);
+        assert!((r - 1.0).abs() < 1e-6 && g.abs() < 1e-6 && b.abs() < 1e-6);
+        assert_eq!(average_srgb8_color(&[10, 20, 30, 0]), [1.0; 3]);
+    }
 
     fn rtex_v4(width: u32, height: u32, mip_count: u32, payload_bytes: usize) -> Vec<u8> {
         let mut bytes = b"RTEX".to_vec();

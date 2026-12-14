@@ -1,6 +1,9 @@
 #![cfg(feature = "ui")]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+};
 
 use crate::{
     ecs::{
@@ -51,10 +54,26 @@ fn format_timers(system_timers: &[(UpdatePhase, Vec<(String, Timer)>)]) -> Strin
     buf
 }
 
+/// One of the engine's windows; `open(false)` hides it, applied only when hidden as it also adds a
+/// close button.
+fn engine_window<'a>(title: &str, show: bool, hidden: &'a mut bool) -> egui::Window<'a> {
+    let window = egui::Window::new(title.to_owned());
+    if show {
+        window
+    } else {
+        window.open(hidden)
+    }
+}
+
 pub struct EguiComponent {
     pub egui_client: Arc<EguiClient>,
+    /// The engine's "Pill Engine" and "Details" windows; on by default.
+    pub show_engine_windows: bool,
     game_overlay: Option<DebugUiCallback>,
     registered_ui: Vec<RegisteredUi>,
+    // Frame delta times (ms) of the last second, for the averaged FPS / frame time readout
+    frame_times: VecDeque<f32>,
+    frame_times_sum: f32,
 }
 
 impl Default for EguiComponent {
@@ -67,8 +86,11 @@ impl EguiComponent {
     pub fn new() -> Self {
         Self {
             egui_client: EguiClient::new(),
+            show_engine_windows: true,
             game_overlay: None,
             registered_ui: Vec::new(),
+            frame_times: VecDeque::new(),
+            frame_times_sum: 0.0,
         }
     }
 
@@ -148,7 +170,20 @@ impl EguiComponent {
                     .sum::<f32>()
             })
             .sum::<f32>();
+        // 1 s moving average, so the readout changes slowly enough to read
         let frame_delta_time = engine.frame_delta_time;
+        let frame_delta_time = {
+            let egui_component = engine.get_global_component_mut::<EguiComponent>()?;
+            egui_component.frame_times.push_back(frame_delta_time);
+            egui_component.frame_times_sum += frame_delta_time;
+            while egui_component.frame_times.len() > 1
+                && egui_component.frame_times_sum - egui_component.frame_times[0] >= 1000.0
+            {
+                egui_component.frame_times_sum -=
+                    egui_component.frame_times.pop_front().unwrap_or_default();
+            }
+            egui_component.frame_times_sum / egui_component.frame_times.len() as f32
+        };
 
         let build_mode = engine.process.mode.as_str();
         let build_target = engine.process.target.as_str();
@@ -156,16 +191,17 @@ impl EguiComponent {
             .get_global_component::<BuildStatusIndicatorComponent>()?
             .last_build_status;
 
-        let registered_ui = engine
-            .get_global_component::<EguiComponent>()?
-            .snapshot_registered_ui();
+        let egui_component = engine.get_global_component::<EguiComponent>()?;
+        let registered_ui = egui_component.snapshot_registered_ui();
+        let show_engine_windows = egui_component.show_engine_windows;
 
         let ui: UiFunction = Box::new(move |ui: &egui::Context| {
             if let Some(ref overlay) = game_overlay {
                 overlay(ui);
             }
-            egui::Window::new("Pill Engine")
-                .default_open(true)
+            let mut hidden = false;
+            engine_window("Pill Engine", show_engine_windows, &mut hidden)
+                .default_open(false)
                 .resizable(true)
                 .anchor(egui::Align2::LEFT_TOP, [0.0, 0.0])
                 .show(ui, |ui| {
@@ -186,7 +222,7 @@ impl EguiComponent {
                     });
                 });
 
-            egui::Window::new("Details")
+            engine_window("Details", show_engine_windows, &mut hidden)
                 .default_open(false)
                 .resizable(true)
                 .show(ui, |ui| {

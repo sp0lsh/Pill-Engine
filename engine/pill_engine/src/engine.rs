@@ -8,8 +8,8 @@ use crate::{
 };
 
 use pill_core::{
-    debug, error, get_game_error_message, get_type_name, info, EngineError, LogContext,
-    PillSlotMapKey, PillStyle, PillTypeMap, Timer, Vector2f,
+    debug, error, get_game_error_message, get_type_name, info, EngineError, LogContext, Matrix4f,
+    PillError, PillSlotMapKey, PillStyle, PillTypeMap, Timer, Vector2f,
 };
 
 use pill_core::{ErrorContext, Result};
@@ -45,6 +45,8 @@ pub struct Engine {
     pub(crate) frame_delta_time: f32, // In milliseconds
     // Game-defined scene passes, moved into the renderer's pass chain on the first frame
     pub(crate) custom_render_passes: Vec<Box<dyn Pass>>,
+    #[cfg(feature = "asset_pack")]
+    pub(crate) asset_pack: Option<pill_assets::Ppak<'static>>,
 }
 
 // ---- INTERNAL -----------------------------------------------------------------
@@ -78,6 +80,8 @@ impl Engine {
             game_resources_directory_path,
             frame_delta_time: 0.0,
             custom_render_passes: Vec::new(),
+            #[cfg(feature = "asset_pack")]
+            asset_pack: None,
         }
     }
 
@@ -102,15 +106,19 @@ impl Engine {
             game_resources_directory_path: std::path::PathBuf::new(),
             frame_delta_time: 0.0,
             custom_render_passes: Vec::new(),
+            #[cfg(feature = "asset_pack")]
+            asset_pack: None,
         }
     }
 
     fn create_default_resources(&mut self) -> Result<()> {
         // Register resources and their limits
 
-        // Renderer handles are packed into 8-bit render queue key fields
+        // Renderer handles are packed into the render queue key's index fields
         let max_material_count = limit_to_render_key(
             "MAX_MATERIALS",
+            // Slot indices start at 1 and index the GPU material array
+            (RENDER_QUEUE_KEY_MATERIAL_INDEX.max as usize).min(MATERIAL_ARRAY_CAPACITY - 1),
             self.config
                 .get_int("MAX_MATERIALS")
                 .unwrap_or(MAX_MATERIALS as i64) as usize,
@@ -121,6 +129,7 @@ impl Engine {
             .unwrap_or(MAX_TEXTURES as i64) as usize;
         let max_mesh_count = limit_to_render_key(
             "MAX_MESHES",
+            RENDER_QUEUE_KEY_MESH_INDEX.max as usize,
             self.config
                 .get_int("MAX_MESHES")
                 .unwrap_or(MAX_MESHES as i64) as usize,
@@ -137,18 +146,9 @@ impl Engine {
             self.register_resource_type::<RendererTexture>(max_texture_count)?;
             self.register_resource_type::<RendererMesh>(max_mesh_count)?;
 
-            // Upload neutral 1×1 fallback textures for the IBL slots; game may override before first frame.
-            let diff_h = self.renderer.create_texture_from_pixels(
-                "pill_engine_default_ibl_diffuse",
-                TextureData {
-                    mips: &[DEFAULT_IBL_FALLBACK_PIXEL],
-                    width: 1,
-                    height: 1,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                },
-            )?;
-            let spec_h = self.renderer.create_texture_from_pixels(
-                "pill_engine_default_ibl_specular",
+            // Neutral 1×1 environment the IBL is baked from until the game sets one
+            let environment_h = self.renderer.create_texture_from_pixels(
+                "pill_engine_default_environment",
                 TextureData {
                     mips: &[DEFAULT_IBL_FALLBACK_PIXEL],
                     width: 1,
@@ -162,10 +162,9 @@ impl Engine {
                 include_bytes!("../res/textures/brdf_lut.cooked_tex"),
             )?;
             let rs = self.get_global_component_mut::<RenderStateComponent>()?;
-            rs.ibl_diffuse = diff_h;
-            rs.ibl_specular = spec_h;
             rs.ibl_brdf_lut = lut_h;
-            rs.default_ibl = [diff_h, spec_h, lut_h];
+            rs.default_environment = environment_h;
+            rs.default_brdf_lut = lut_h;
         }
 
         self.register_resource_type::<Material>(max_material_count)?;
@@ -260,6 +259,7 @@ impl Engine {
         // Register global components
         self.add_global_component(TimeComponent::new())?;
         self.add_global_component(DeferredUpdateComponent::new())?;
+        self.add_global_component(GpuSkinningComponent::default())?;
         #[cfg(feature = "ui")]
         {
             self.add_global_component(EguiComponent::new())?;
@@ -298,6 +298,12 @@ impl Engine {
             TIME_SYSTEM.name,
             TIME_SYSTEM.system_function,
             TIME_SYSTEM.update_phase,
+        )?;
+        #[cfg(feature = "gltf_loading")]
+        self.system_manager.add_system(
+            SKELETAL_ANIMATION_SYSTEM.name,
+            SKELETAL_ANIMATION_SYSTEM.system_function,
+            SKELETAL_ANIMATION_SYSTEM.update_phase,
         )?;
         self.system_manager.add_system(
             DEFERRED_UPDATE_SYSTEM.name,
@@ -503,6 +509,13 @@ impl Engine {
         debug!(LogContext::Input => "Got new mouse wheel input");
     }
 
+    /// Cursor lock the game requested (`InputComponent::set_cursor_locked`), for the host.
+    pub fn cursor_lock_requested(&self) -> bool {
+        self.get_global_component::<InputComponent>()
+            .map(InputComponent::cursor_locked)
+            .unwrap_or(false)
+    }
+
     pub fn pass_mouse_delta_input(&mut self, delta: &(f64, f64)) {
         let input_event = InputEvent::Mouse(MouseEvent::Delta {
             delta: Vector2f::new(delta.0 as f32, delta.1 as f32),
@@ -535,9 +548,8 @@ impl Engine {
 
 // --- API ------------------------------------------------------------------
 
-/// Caps a resource count to what the render queue key's 8-bit index fields can address.
-fn limit_to_render_key(name: &str, count: usize) -> usize {
-    let limit = RENDER_QUEUE_KEY_MESH_INDEX.max as usize;
+/// Caps a resource count to what its render queue key index field can address (`limit`).
+fn limit_to_render_key(name: &str, limit: usize, count: usize) -> usize {
     if count > limit {
         error!(LogContext::Engine => "{} = {} exceeds the render queue key limit; using {}", name, count, limit);
     }
@@ -561,6 +573,11 @@ impl Engine {
             self.custom_render_passes.push(pass);
             Ok(())
         }
+    }
+
+    /// Swapchain size in physical pixels (the space of `InputComponent::get_mouse_position`).
+    pub fn get_surface_size(&self) -> (u32, u32) {
+        self.renderer.get_surface_size()
     }
 
     /// Creates a single-mip Rgba32Float texture from f32 pixels for `RenderStateComponent`.
@@ -606,6 +623,56 @@ impl Engine {
                 format: wgpu::TextureFormat::Rgba32Float,
             },
         )
+    }
+
+    /// Mounts an embedded PPAK archive (`include_bytes!` of the `assets.pak` a game's build script
+    /// writes with `pill_assets::write_pack_for_build`). Path-based resources and `read_asset`
+    /// then resolve from the pack first.
+    #[cfg(feature = "asset_pack")]
+    pub fn mount_asset_pack(&mut self, bytes: &'static [u8]) -> Result<()> {
+        let pack = pill_assets::Ppak::parse(bytes)
+            .ok_or("asset pack: not a PPAK v4 archive (malformed, empty or wrong version)")?;
+        self.asset_pack = Some(pack);
+        Ok(())
+    }
+
+    /// Whether an asset pack is mounted (release/wasm builds).
+    pub fn has_asset_pack(&self) -> bool {
+        #[cfg(feature = "asset_pack")]
+        return self.asset_pack.is_some();
+        #[cfg(not(feature = "asset_pack"))]
+        false
+    }
+
+    /// Bytes of `relative_path` (relative to `res/`) from the mounted asset pack, if it has it.
+    #[cfg_attr(not(feature = "asset_pack"), allow(unused_variables))]
+    pub(crate) fn packed_asset(
+        &self,
+        relative_path: &std::path::Path,
+    ) -> Option<std::borrow::Cow<'static, [u8]>> {
+        #[cfg(feature = "asset_pack")]
+        return self
+            .asset_pack
+            .as_ref()?
+            .get(&relative_path.to_string_lossy().replace('\\', "/"));
+        #[cfg(not(feature = "asset_pack"))]
+        None
+    }
+
+    /// Reads an asset by `res/`-relative path: from the mounted asset pack when it has the entry,
+    /// otherwise from disk (native only).
+    pub fn read_asset(
+        &self,
+        relative_path: impl AsRef<std::path::Path>,
+    ) -> Result<std::borrow::Cow<'static, [u8]>> {
+        let relative_path = relative_path.as_ref();
+        if let Some(bytes) = self.packed_asset(relative_path) {
+            return Ok(bytes);
+        }
+        let path = self.game_resources_directory_path.join(relative_path);
+        std::fs::read(&path)
+            .map(std::borrow::Cow::Owned)
+            .map_err(|e| format!("Failed to read asset {path:?}: {e}").into())
     }
 
     /// Uploads a pill_assets `.cooked_tex` (RTEX v1 → Rgba8UnormSrgb, v2 → Rgba32Float, v4 → mipped
@@ -1237,6 +1304,70 @@ impl Engine {
         T: Resource<Storage = ResourceStorage<T>>,
     {
         self.resource_manager.get_resource_by_name_mut::<T>(name)
+    }
+
+    /// Adds a skinned glTF model (`parse_gltf_skinned`) for `SkeletalAnimationComponent`s to play.
+    /// Every skinned primitive is uploaded once and shared by all entities that show it.
+    #[cfg(feature = "gltf_loading")]
+    pub fn add_skeletal_model(
+        &mut self,
+        data: pill_assets::gltf_skin::GltfSkinnedData,
+    ) -> Result<SkeletalModelHandle> {
+        let mut sources = Vec::with_capacity(data.primitives.len());
+        for primitive in &data.primitives {
+            let skin = data
+                .skins
+                .get(primitive.skin)
+                .ok_or_else(|| PillError::from("Skeletal model: primitive skin out of range"))?;
+            let source = crate::graphics::pass_skinning::skin_source(primitive, skin)?;
+            let skinning = self.get_global_component_mut::<GpuSkinningComponent>()?;
+            skinning.sources.push(source);
+            sources.push(SkinSourceId(skinning.sources.len() - 1));
+        }
+        let skinning = self.get_global_component_mut::<GpuSkinningComponent>()?;
+        skinning.models.push(SkeletalModel { data, sources });
+        Ok(SkeletalModelHandle(skinning.models.len() - 1))
+    }
+
+    /// The nodes, skins, primitives and animations (names, durations) of a skeletal model.
+    #[cfg(feature = "gltf_loading")]
+    pub fn get_skeletal_model(
+        &self,
+        model: SkeletalModelHandle,
+    ) -> Result<&pill_assets::gltf_skin::GltfSkinnedData> {
+        self.get_global_component::<GpuSkinningComponent>()?
+            .models
+            .get(model.0)
+            .map(|model| &model.data)
+            .ok_or_else(|| PillError::from("Skeletal model: unknown handle"))
+    }
+
+    /// CPU time of the last frame's skeletal animation update (posing all entities), ms.
+    pub fn get_skeletal_animation_cpu_ms(&self) -> Result<f32> {
+        Ok(self.get_global_component::<GpuSkinningComponent>()?.cpu_ms)
+    }
+
+    /// Overwrites a mesh's GPU vertices in place (same vertex count, indices unchanged), e.g. for
+    /// CPU skinning; culling bounds follow. The CPU-side `Mesh::data` keeps the original vertices.
+    pub fn update_mesh_vertices(
+        &mut self,
+        mesh_handle: &MeshHandle,
+        vertices: &[MeshVertex],
+    ) -> Result<()> {
+        #[cfg(not(feature = "headless"))]
+        {
+            let name = self
+                .resource_manager
+                .get_resource::<Mesh>(mesh_handle)?
+                .name
+                .clone();
+            self.resource_manager
+                .get_resource_by_name_mut::<RendererMesh>(&name)?
+                .update_vertices(self.renderer.get_queue(), vertices)?;
+        }
+        #[cfg(feature = "headless")]
+        let _ = (mesh_handle, vertices);
+        Ok(())
     }
 
     // Removes resource associated with resource handle from the engine
