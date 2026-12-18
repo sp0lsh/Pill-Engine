@@ -544,6 +544,7 @@ impl RenderingResourcesManager {
             depth_texture,
             offscreen_targets,
             shader_handles: &self.shaders,
+            shader_jobs: &self.shader_jobs,
             texture_handles: &self.textures,
             resource_epoch: self.resource_epoch,
         }
